@@ -17,24 +17,29 @@ from oplus_tool.network import download,RangeReader
 from tests.fixtures import make_payload
 
 @contextmanager
-def serve(data,ignore_range=False,bad_range=False):
+def serve(data,ignore_range=False,bad_range=False,etag='"fixture-v1"',encoding=None,range_limit=None):
     stats={'sent':0,'ranges':[]}
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
         def do_HEAD(self):
             self.send_response(200);self.send_header('Content-Length',str(len(data)))
             if not ignore_range:self.send_header('Accept-Ranges','bytes')
-            self.send_header('ETag','"fixture-v1"');self.end_headers()
+            self.send_header('ETag',etag);self.end_headers()
         def do_GET(self):
             range=self.headers.get('Range','');stats['ranges'].append(range)
             m=re.fullmatch(r'bytes=(\d+)-(\d*)',range)
             if m and not ignore_range:
                 start=int(m[1]);end=min(int(m[2]) if m[2] else len(data)-1,len(data)-1)
                 if start>=len(data):self.send_response(416);self.end_headers();return
+                if range_limit:
+                    end = min(end, start + range_limit - 1)
                 body=data[start:end+1];self.send_response(206)
                 self.send_header('Content-Range',f'bytes {start+int(bad_range)}-{end}/{len(data)}')
             else:body=data;self.send_response(200)
-            self.send_header('Content-Length',str(len(body)));self.send_header('Accept-Ranges','bytes');self.send_header('ETag','"fixture-v1"');self.end_headers()
+            self.send_header('Content-Length',str(len(body)));self.send_header('Accept-Ranges','bytes');self.send_header('ETag',etag)
+            if encoding:
+                self.send_header('Content-Encoding', encoding)
+            self.end_headers()
             try:self.wfile.write(body);stats['sent']+=len(body)
             except (ConnectionError,OSError):pass
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler);worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
@@ -44,7 +49,13 @@ def serve(data,ignore_range=False,bad_range=False):
 def progress(*args):pass
 
 class CoreTests(unittest.TestCase):
-    def setUp(self):self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name);self.cancel=threading.Event()
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.cancel = threading.Event()
+        lock_directory = patch('oplus_tool.network.DATA', self.root)
+        lock_directory.start()
+        self.addCleanup(lock_directory.stop)
     def tearDown(self):self.tmp.cleanup()
     def test_adb_parse_and_region(self):
         props=adb.parse_props('[ro.product.brand]: [OPPO]\n[ro.product.model]: [PHY110]\n[ro.build.version.ota]: [PHY110_11.H.10_3100_202610291237]\n[ro.boot.slot_suffix]: [_b]\n[ro.build.oplus_nv_id]: [10010111]\n[persist.sys.oplus.region]: [EU]\n[ro.oplus.version.base]: [.hash]\n')
@@ -74,6 +85,14 @@ class CoreTests(unittest.TestCase):
         for ignore,bad in ((True,False),(False,True)):
             with serve(b'A'*4096,ignore,bad) as (url,stats):
                 with self.assertRaises(RuntimeError):RangeReader(url)
+    def test_official_cdn_utf8_label_keeps_raw_zip_bytes(self):
+        archive, _ = make_payload(self.root, compressed=True)
+        data = archive.read_bytes()
+        with serve(data, encoding='UTF-8') as (url, stats):
+            self.assertEqual(payload.inspect(url).partitions[0].name, 'boot')
+            dest = self.root / 'official.zip'
+            download(url, dest, self.cancel, progress, len(data), sha256=hashlib.sha256(data).hexdigest())
+        self.assertEqual(dest.read_bytes(), data)
     def test_download_and_resume_with_hash(self):
         data=b'ROM-CONTENT'*400000;md5=hashlib.md5(data).hexdigest();dest=self.root/'download.zip'
         with serve(data) as (url,stats):
@@ -91,6 +110,57 @@ class CoreTests(unittest.TestCase):
             with self.assertRaises(Cancelled):download(url,dest,self.cancel,stop,len(data),md5)
             self.cancel.clear();download(url,dest,self.cancel,progress,len(data),md5)
             self.assertEqual(dest.read_bytes(),data)
+    def test_download_finishes_resume_across_capped_ranges(self):
+        data = b'ROM!' * 700000
+        dest = self.root / 'capped.zip'
+        with serve(data, range_limit=512 * 1024) as (url, stats):
+            def stop(*args):
+                self.cancel.set()
+            with self.assertRaises(Cancelled):
+                download(url, dest, self.cancel, stop, len(data))
+            self.cancel.clear()
+            download(url, dest, self.cancel, progress, len(data))
+            self.assertEqual(stats['ranges'][:3], ['', 'bytes=1048576-', 'bytes=1572864-'])
+            self.assertEqual(dest.read_bytes(), data)
+    def test_download_restarts_after_validator_change(self):
+        data = b'NEW!' * 700000
+        dest = self.root / 'changed.zip'
+        with serve(data) as (url, stats):
+            def stop(*args):
+                self.cancel.set()
+            with self.assertRaises(Cancelled):
+                download(url, dest, self.cancel, stop, len(data))
+            self.cancel.clear()
+            partial = dest.with_name(dest.name + '.part')
+            partial.write_bytes(b'A' * partial.stat().st_size)
+            sidecar = partial.with_name(partial.name + '.json')
+            info = json.loads(sidecar.read_text(encoding='utf-8'))
+            info['etag'] = '"fixture-v0"'
+            sidecar.write_text(json.dumps(info), encoding='utf-8')
+            download(url, dest, self.cancel, progress, len(data))
+            self.assertEqual(stats['ranges'][-2:], ['bytes=1048576-', ''])
+            self.assertEqual(dest.read_bytes(), data)
+    def test_download_does_not_resume_using_only_a_weak_etag(self):
+        data = b'ROM!' * 700000
+        dest = self.root / 'weak-etag.zip'
+        with serve(data, etag='W/"fixture-v1"') as (url, stats):
+            def stop(*args):
+                self.cancel.set()
+            with self.assertRaises(Cancelled):
+                download(url, dest, self.cancel, stop, len(data))
+            self.cancel.clear()
+            download(url, dest, self.cancel, progress, len(data))
+            self.assertEqual(stats['ranges'], ['', ''])
+            self.assertEqual(dest.read_bytes(), data)
+    def test_download_cannot_start_twice_for_same_destination(self):
+        dest = self.root / 'locked.zip'
+        with serve(b'firmware') as (url, stats):
+            def try_parallel_download(done, total, message):
+                with self.assertRaisesRegex(RuntimeError, '下载任务正在使用'):
+                    download(url, dest, self.cancel, progress)
+            download(url, dest, self.cancel, try_parallel_download)
+            self.assertEqual(stats['ranges'], [''])
+            self.assertEqual(dest.read_bytes(), b'firmware')
     def test_hash_failure_does_not_publish(self):
         dest=self.root/'bad.zip'
         with serve(b'x'*1024) as (url,stats):
@@ -118,6 +188,39 @@ class CoreTests(unittest.TestCase):
             old=self.root/'old';old.mkdir(exist_ok=True);(old/'boot.img').write_bytes(images['boot'])
             out=self.root/('out'+str(delta));engine.extract(info,['boot','init_boot'],out,str(old),self.cancel,progress,progress,'ssut')
             self.assertEqual((out/'boot.img').read_bytes(),images['boot']);self.assertEqual((out/'init_boot.img').read_bytes(),images['init_boot']);self.assertFalse((out/'vendor.img').exists())
+    def test_ssut_supports_legacy_move_and_compressed_zip(self):
+        archive, images = make_payload(self.root, delta=True, compressed=True, source_copy_type=2)
+        info = payload.inspect(archive)
+        old = self.root / 'old'
+        old.mkdir()
+        (old / 'boot.img').write_bytes(images['boot'])
+        out = self.root / 'out'
+        engine.extract(info, ['boot'], out, old, self.cancel, progress, progress, 'ssut')
+        self.assertEqual((out / 'boot.img').read_bytes(), images['boot'])
+        self.assertEqual(sorted(path.name for path in out.iterdir()), ['boot.img', 'extraction-report.json'])
+    def test_extract_rejects_source_changed_after_inspection(self):
+        archive, _ = make_payload(self.root)
+        info = payload.inspect(archive)
+        with archive.open('ab') as file:
+            file.write(b'new version')
+        out = self.root / 'out'
+        with self.assertRaisesRegex(ValueError, '来源.*已变化'):
+            engine.extract(info, ['boot'], out, '', self.cancel, progress, progress)
+        self.assertFalse(out.exists())
+    def test_extract_rolls_back_after_late_output_collision(self):
+        archive, _ = make_payload(self.root)
+        info = payload.inspect(archive)
+        out = self.root / 'out'
+        collision = out / 'init_boot.img'
+
+        def create_conflicting_file(done, total, message):
+            if message == '校验 init_boot.img':
+                collision.write_bytes(b'keep existing file')
+
+        with self.assertRaises(FileExistsError):
+            engine.extract(info, ['boot', 'init_boot'], out, '', self.cancel, create_conflicting_file, progress, 'ssut')
+        self.assertEqual(collision.read_bytes(), b'keep existing file')
+        self.assertEqual(list(out.iterdir()), [collision])
     def test_delta_baseline_and_unsupported_preflight(self):
         archive,images=make_payload(self.root,delta=True);info=payload.inspect(str(archive))
         with self.assertRaisesRegex(ValueError,'基线'):engine.extract(info,['boot'],self.root/'out','',self.cancel,progress,progress,'ssut')
@@ -139,6 +242,21 @@ class CoreTests(unittest.TestCase):
                 engine.extract(info,['boot','init_boot'],out,'',self.cancel,progress,progress,'xishang')
                 self.assertEqual((out/'boot.img').read_bytes(),images['boot']);self.assertEqual((out/'init_boot.img').read_bytes(),images['init_boot'])
                 if remote:self.assertLess(stats['sent'],archive.stat().st_size)
+    def test_remote_auto_falls_back_when_preferred_engine_is_unavailable(self):
+        archive, images = make_payload(self.root)
+        engine_path = engine.engine_path
+
+        def find_engine(name, custom=''):
+            if name == 'xishang':
+                raise FileNotFoundError('xishang is unavailable')
+            return engine_path(name, custom)
+
+        with serve(archive.read_bytes()) as (url, stats), patch.object(engine, 'engine_path', side_effect=find_engine):
+            out = self.root / 'out'
+            engine.extract(payload.inspect(url), ['boot'], out, '', self.cancel, progress, progress)
+        self.assertEqual((out / 'boot.img').read_bytes(), images['boot'])
+        report = json.loads((out / 'extraction-report.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['engine'], 'ssut')
     def test_opex_patch_package_parsing(self):
         from vendor.oplus_tracker.tomboy_pro import QueryResult, QueryConfig
         cfg = QueryConfig('PYB110_11.A', 'PYB110', 'cn', 'manual', '0'*64)

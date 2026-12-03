@@ -10,7 +10,7 @@ from uuid import uuid4
 from .common import RESOURCE, HOME, CREATE_NO_WINDOW, check_cancel, Cancelled
 from .adb import adb_path, command, device_from_props, parse_props
 from .ota_picker import LEGACY_ENTRY, MODERN_ENTRY, LocalUpdatePicker
-from .push_validation import inspect_package_safety, validate_push_source
+from .push_validation import inspect_package_safety, package_suffix, read_zip_metadata, validate_push_source
 
 PACKAGE_ASSISTANT = "com.color.otaassistant"
 _picker_lock = threading.Lock()
@@ -26,7 +26,6 @@ def get_assistant_apk(is_legacy=False, custom_dir="") -> Path:
         RESOURCE / "tools/apk" / apk_name,
         HOME / "tools/apk" / apk_name,
         HOME.parent / "tools/apk" / apk_name,
-        Path(r"D:\手机工具\coloros助手\coloros-assist\apk") / apk_name,
     ])
     for p in candidates:
         if p.is_file():
@@ -77,6 +76,8 @@ def get_device_free_space(serial: str, custom_adb="", path="/sdcard") -> int:
 
 def _run_transfer_command(cmd, cancel, on_poll=None):
     """Drain adb output while polling for cancellation; always reap the writer."""
+    if cancel is not None:
+        check_cancel(cancel)
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -136,6 +137,8 @@ def _push_package_file(serial: str, local_path: Path, remote_path: str, custom_a
             progress(current, local_size, f"正在推送固件至手机… {current / 1024**2:.1f} / {local_size / 1024**2:.1f} MiB ({speed:.1f} MiB/s)")
 
     _run_transfer_command([*adb, "push", str(local_path), remote_path], cancel, report_progress if progress else None)
+    if cancel is not None:
+        check_cancel(cancel)
     if progress:
         progress(0, 0, "固件推送完成，正在核验手机端文件大小和 SHA256…")
     remote_size = command(["-s", serial, "shell", "stat", "-c", "%s", remote_path], custom_adb, timeout=10).strip()
@@ -149,22 +152,8 @@ def _push_package_file(serial: str, local_path: Path, remote_path: str, custom_a
         raise RuntimeError("手机端固件 SHA256 与本地文件不一致。")
 
 def _package_version(path):
-    try:
-        with zipfile.ZipFile(path) as archive:
-            for name in ("META-INF/com/android/metadata", "metadata"):
-                if name not in archive.namelist():
-                    continue
-                with archive.open(name) as metadata:
-                    raw = metadata.read(65537)
-                if len(raw) > 65536:
-                    raise ValueError("固件的版本元数据过大。")
-                for line in raw.decode("utf-8", errors="replace").splitlines():
-                    key, _, value = line.partition("=")
-                    if key == "version_name":
-                        return value.strip()
-    except zipfile.BadZipFile:
-        pass  # Catalog-verified encrypted OZIPs have no readable ZIP metadata.
-    return ""
+    with zipfile.ZipFile(path) as archive:
+        return read_zip_metadata(archive).get("version_name", "").strip()
 
 
 def trigger_downgrade(serial: str, remote_path: str, custom_adb="", is_legacy=False, log=None,
@@ -199,13 +188,15 @@ def push_and_install(serial: str, local_package: Path, custom_adb="", cancel=Non
     if expected_model and device.model.casefold() != expected_model.casefold():
         raise ValueError("设备型号自确认后已变化，请重新选择设备。")
     local_sha256 = validate_push_source(local_package, device, record, cancel, progress, custom_adb=custom_adb)
-    expected_version = _package_version(local_package)
+    suffix = package_suffix(local_package)
+    expected_version = _package_version(local_package) if suffix == ".zip" else ""
+    sdk = props.get("ro.build.version.sdk", "")
     release = props.get("ro.build.version.release", "").split(".")[0]
-    android_ver = int(release) if release.isdigit() else 12
-    is_legacy = android_ver < 11
+    is_legacy = int(sdk) < 30 if sdk.isdigit() else release.isdigit() and int(release) < 11
 
     if log:
-        log(f"目标设备: {serial} (Android {android_ver})，适配模式: {'ColorOS 11.3 早期版本' if is_legacy else 'ColorOS 11.3+ 现代版'}")
+        android_version = props.get("ro.build.version.release") or "版本未知"
+        log(f"目标设备：{serial}（Android {android_version}），适配模式：{'旧版更新器' if is_legacy else '现代更新器'}")
 
     if cancel is not None: check_cancel(cancel)
     req_size = local_package.stat().st_size
@@ -216,7 +207,6 @@ def push_and_install(serial: str, local_package: Path, custom_adb="", cancel=Non
         if avail < req_size + 300 * 1024 * 1024:
             raise RuntimeError(f"手机存储空间不足！剩余空间 {avail / 1024**3:.2f} GiB，需要至少 {(req_size + 300*1024*1024) / 1024**3:.2f} GiB。请清理手机存储后重试。")
 
-    suffix = '.zip' if local_package.suffix.lower() == '.zip' else '.ozip'
     remote_dir = f"/sdcard/OPPOFirmwareTool-{uuid4().hex}"
     target_remote = f"{remote_dir}/firmware{suffix}"
     shell = ["-s", serial, "shell"]

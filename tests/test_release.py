@@ -30,6 +30,10 @@ class ReleaseTests(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
+        manifest = {key: {'url': f'https://github.com/example/{key}', 'archive_sha256': '0' * 64,
+                          'binary_sha256': hashlib.sha256((self.root / 'tools' / name).read_bytes()).hexdigest()}
+                    for key, name in build.ENGINES.items()}
+        (self.root / 'tools/versions.json').write_text(json.dumps(manifest), encoding='utf-8')
         (self.root / 'README.md').write_text(f'当前版本 **v{__version__}**。', encoding='utf-8')
         (self.root / 'app.py').write_text('release_value = 1\n', encoding='utf-8')
         hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -54,12 +58,31 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse(report_path.exists())
             report_path.write_text(json.dumps(payload), encoding='utf-8')
         self.package(make_report)
+        self.assertEqual(json.loads((self.root / build.REPORT).read_text()), self.report)
         for filename in ('OPPOFirmwareTool-Windows-x64.zip', 'OPPOFirmwareTool-Source.zip'):
             with zipfile.ZipFile(self.output / filename) as archive:
                 self.assertFalse(any(n.startswith(self.output.name + '/') for n in archive.namelist()))
                 self.assertEqual(json.loads(archive.read(build.REPORT)), payload)
                 for apk in ('tools/apk/OTA_17.apk', 'tools/apk/OTA_113.apk'):
                     self.assertEqual(archive.read(apk), (self.root / apk).read_bytes())
+
+    def test_archives_exclude_workspace_files_and_local_checks(self):
+        for name in ('.env', 'settings.json', 'docs/source-check.json', 'downloads/firmware.zip',
+                     'oplus_tool/data/private.json', 'custom-output/OPPOFirmwareTool/_internal/oplus_tool/data/private.json',
+                     'custom-output/OPPOFirmwareTool/docs/source-check.json'):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('local data')
+        self.package(lambda args, **kw: Path(args[-1]).write_text(json.dumps(self.report)))
+        for path in self.output.glob('*.zip'):
+            with zipfile.ZipFile(path) as archive:
+                self.assertTrue({'.env', 'settings.json', 'docs/source-check.json', 'downloads/firmware.zip',
+                                 'oplus_tool/data/private.json', '_internal/oplus_tool/data/private.json'}.isdisjoint(archive.namelist()))
+
+    def test_wrong_engine_digest_stops_before_packaging(self):
+        (self.root / 'tools/payload-dumper-xishang.exe').write_bytes(b'different binary')
+        with self.assertRaisesRegex(RuntimeError, 'SHA256'):
+            self.package(lambda *a, **kw: self.fail('引擎校验失败时不应开始打包'))
 
     def test_missing_legacy_apk_stops_build_before_packaging(self):
         (self.root / 'tools/apk/OTA_113.apk').unlink()

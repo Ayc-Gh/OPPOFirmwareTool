@@ -1,6 +1,8 @@
 import subprocess
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from oplus_tool import adb
 from oplus_tool.common import Cancelled
@@ -17,6 +19,19 @@ class RootIdentifierTests(unittest.TestCase):
             devices,notes=adb.scan()
         self.assertEqual(len(devices),1);self.assertEqual(notes,[])
         self.assertTrue(all('su' not in call.args[0] for call in cmd.call_args_list))
+    def test_scan_handles_daemon_startup_output_and_regional_nv(self):
+        props = ('[ro.product.brand]: [OPPO]\n[ro.product.model]: [PHY110]\n'
+                 '[ro.build.oplus_nv_id]: [00110111]\n[persist.sys.oplus.region]: [EU]')
+        rows = '* daemon started\nList of devices attached\nSERIAL device\nOTHER no permissions'
+        with patch.object(adb, 'command', side_effect=[rows, props]) as cmd:
+            devices, notes = adb.scan()
+        self.assertEqual([device.region for device in devices], ['ru'])
+        self.assertIn('no permissions', notes[0])
+        self.assertEqual(cmd.call_count, 2)
+    def test_invalid_custom_adb_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(FileNotFoundError, '设置中指定'):
+                adb.adb_path(str(Path(tmp) / 'missing-adb.exe'))
     def test_reads_named_identifiers_for_selected_device(self):
         with patch.object(adb,'command',side_effect=['uid=0(root)',GUID_XML,DUID_XML]) as cmd:
             result=adb.read_root_identifiers('SELECTED','custom-adb.exe')

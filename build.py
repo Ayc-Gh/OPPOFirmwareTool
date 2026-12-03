@@ -14,6 +14,7 @@ import sys
 import tempfile
 import zipfile
 from oplus_tool import __version__
+from setup_tools import ENGINES, read_manifest
 
 ROOT=Path(__file__).resolve().parent
 TOOL_FILES = (
@@ -23,18 +24,61 @@ TOOL_FILES = (
 )
 REPORT = 'docs/packaged-check.json'
 SSL_POLICY = 'codex-rejected-cas.pem'
+SOURCE_FILES = (
+    '.gitattributes', '.gitignore', 'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md',
+    'app.py', 'build.py', 'live_check.py', 'requirements.txt', 'setup_tools.py',
+    'verify_online.py', '启动源码版.bat', *TOOL_FILES,
+)
+SOURCE_PATTERNS = (
+    'oplus_tool/*.py', 'oplus_tool/data/model_catalog.json', 'oplus_tool/data/verified_baselines.json',
+    'scripts/*.py', 'tests/*.py', 'vendor/*.py', 'vendor/oplus_tracker/*.py',
+    'vendor/oplus_tracker/LICENSE', 'upstream-source/*.zip', 'licenses/*.txt',
+    'docs/*.md', 'docs/*.json', 'docs/previews/*.png',
+)
+LOCAL_REPORTS = {'docs/debug-check.json', 'docs/source-check.json'}
+DATA_FILES = ('oplus_tool/data/model_catalog.json', 'oplus_tool/data/verified_baselines.json')
 
-def zip_dir(source,dest,include=None):
+def zip_portable(source, dest, project_members):
+    fixed = {'OPPOFirmwareTool.exe', 'README.md', 'THIRD_PARTY_NOTICES.md', 'LICENSE',
+             'licenses/Python-LICENSE.txt', REPORT, *TOOL_FILES}
+    fixed.update(name for name in project_members if name.startswith(('licenses/', 'docs/')))
+    fixed.update(Path(name).name for name in project_members if name.startswith('upstream-source/'))
     with zipfile.ZipFile(dest,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
-        for p in sorted(source.rglob('*')):
-            if p.is_file() and (include is None or include(p.relative_to(source))):z.write(p,p.relative_to(source))
+        candidates = [source / name for name in fixed]
+        candidates.extend((source / '_internal').rglob('*'))
+        candidates.extend((source / 'licenses/python-packages').rglob('*'))
+        for path in sorted(candidates):
+            name = path.relative_to(source).as_posix()
+            if name.startswith('_internal/oplus_tool/data/') and name.removeprefix('_internal/') not in DATA_FILES:
+                continue
+            if path.is_file() and path.resolve() == path:
+                z.write(path, name)
 
-def include_source(path, release_dir):
-    if path.is_relative_to(release_dir) or any(part in {'release','debug-release','.build','__pycache__','.git','verification','.venv'} for part in path.parts):
-        return False
-    if path.parts[0] == 'tools':
-        return path.as_posix() in TOOL_FILES
-    return path.as_posix() not in ('docs/debug-check.json','docs/source-check.json') and path.suffix not in {'.pyc','.part'}
+def source_members(root, release):
+    paths = {root / name for name in SOURCE_FILES}
+    for pattern in SOURCE_PATTERNS:
+        paths.update(root.glob(pattern))
+    if (root / '.git').exists():
+        try:
+            tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=root).decode('utf-8').split('\0')
+        except FileNotFoundError:
+            pass
+        else:
+            tracked_paths = {root / name for name in tracked if name}
+            # New application modules may already be embedded by PyInstaller.
+            paths = {path for path in paths if path.suffix == '.py' or path in tracked_paths}
+    for path in sorted(paths):
+        name = path.relative_to(root).as_posix()
+        if (name not in LOCAL_REPORTS and not path.is_relative_to(release)
+                and path.is_file() and path.resolve() == path):
+            yield name
+
+def zip_source(root, dest, names, report_file):
+    with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        for name in names:
+            if name != REPORT:
+                archive.write(root / name, name)
+        archive.write(report_file, REPORT)
 
 def validate_report(report, expected_apks):
     if (report.get('ok') is not True or report.get('version') != __version__ or
@@ -103,14 +147,22 @@ def main():
     release=(ROOT/args.release_dir).resolve();target=(release/'OPPOFirmwareTool').resolve()
     if not release.is_relative_to(ROOT.resolve()) or release==ROOT.resolve() or target.parent!=release:
         raise RuntimeError('构建输出目录超出项目范围')
+    members = tuple(source_members(ROOT, release))
     declared = re.search(r'^当前版本\s+\*\*v([^*\s]+)\*\*', (ROOT/'README.md').read_text(encoding='utf-8'), re.MULTILINE)
     if not declared or declared[1] != __version__:
         raise RuntimeError(f'README 声明的当前版本须与应用版本 v{__version__} 相同')
     for name in TOOL_FILES:
         if not (ROOT/name).is_file():
             raise FileNotFoundError(ROOT/name)
-    expected_apks = {Path(name).name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest()
-                     for name in TOOL_FILES if name.endswith('.apk')}
+    tool_hashes = {}
+    for name in TOOL_FILES:
+        with (ROOT/name).open('rb') as stream:
+            tool_hashes[name] = stream_sha256(stream)
+    expected_apks = {Path(name).name: digest for name, digest in tool_hashes.items() if name.endswith('.apk')}
+    pinned = read_manifest(ROOT/'tools/versions.json')
+    for engine, name in ENGINES.items():
+        if tool_hashes['tools/' + name] != pinned[engine]['binary_sha256']:
+            raise RuntimeError(f'{name} 与工具清单的 SHA256 不一致，请运行 python setup_tools.py')
     if not args.reuse_build:
         env=os.environ.copy()
         # Qt uses the Windows ICU API. A development Poppler installation on
@@ -125,10 +177,11 @@ def main():
             f"StringFileInfo([StringTable('080404B0', [StringStruct('FileVersion', '{__version__}'), "
             f"StringStruct('ProductVersion', '{__version__}'), StringStruct('ProductName', 'OPPO 固件工作台')])]), "
             "VarFileInfo([VarStruct('Translation', [2052, 1200])])])", encoding='utf-8')
+        data_args = [arg for name in DATA_FILES for arg in ('--add-data', str(ROOT/name)+';oplus_tool/data')]
         subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--windowed','--onedir',
                         '--name','OPPOFirmwareTool','--distpath',str(release),'--workpath',str(ROOT/'.build/work'),
                         '--specpath',str(ROOT/'.build'),'--version-file',str(version_file),'--exclude-module','PySide6.QtWebEngineCore',
-                        '--exclude-module','PySide6.QtWebEngineWidgets','--add-data',str(ROOT/'oplus_tool/data')+';oplus_tool/data',
+                        '--exclude-module','PySide6.QtWebEngineWidgets',*data_args,
                         str(ROOT/'app.py')],cwd=ROOT,check=True,env=env)
     # Clean only diagnostic files created by this project's release validation.
     for path in (target/'DebugConsole.exe',target/'_internal/icuuc.dll.disabled',target/'_internal/icudt78.dll.disabled'):
@@ -140,16 +193,21 @@ def main():
         shutil.copy2(ROOT/name, dest)
     for name in ('README.md','THIRD_PARTY_NOTICES.md','LICENSE'):
         shutil.copy2(ROOT/name,target/name)
-    shutil.copytree(ROOT/'licenses',target/'licenses',dirs_exist_ok=True)
+    for name in members:
+        if name.startswith('licenses/') or (name.startswith('docs/') and name != REPORT):
+            dest = target / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, dest)
     # Supply all installed Python dependency license texts without including caches.
     licenses=target/'licenses/python-packages';licenses.mkdir(parents=True,exist_ok=True)
     for dist in importlib.metadata.distributions():
-        if dist.metadata['Name'].lower() not in {'pyside6','pyside6-essentials','pyside6-addons','shiboken6','requests','cryptography','asn1crypto','cffi','pycparser','urllib3','certifi','charset-normalizer','idna','pyinstaller','pyinstaller-hooks-contrib'}:continue
+        name = dist.metadata['Name']
+        if name.lower().replace('_','-') not in {'pyside6','pyside6-essentials','pyside6-addons','shiboken6','requests','cryptography','asn1crypto','cffi','pycparser','urllib3','certifi','charset-normalizer','idna','pyinstaller','pyinstaller-hooks-contrib'}:continue
         for file in dist.files or []:
             if ('license' in str(file).lower() or 'copying' in file.name.lower() or 'notice' in file.name.lower()) and not str(file).endswith('.py'):
                 src=Path(dist.locate_file(file))
                 if src.is_file():
-                    dest=licenses/dist.metadata['Name']/file;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,dest)
+                    dest=licenses/name/file;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,dest)
     python_license=Path(sys.base_prefix)/'LICENSE.txt'
     if python_license.exists():shutil.copy2(python_license,target/'licenses/Python-LICENSE.txt')
     with tempfile.TemporaryDirectory(dir=release) as tmp:
@@ -161,18 +219,19 @@ def main():
                        cwd=target, check=True, timeout=90, env=env)
         report = json.loads(report_file.read_text(encoding='utf-8'))
         validate_report(report, expected_apks)
-        shutil.copy2(report_file, ROOT/REPORT)
-        shutil.copytree(ROOT/'docs',target/'docs',dirs_exist_ok=True)
-        for path in (ROOT/'upstream-source').glob('*.zip'):
-            shutil.copy2(path,target/path.name)
+        (target / REPORT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(report_file, target / REPORT)
+        for name in members:
+            if name.startswith('upstream-source/'):
+                shutil.copy2(ROOT/name,target/Path(name).name)
         source = staging/'OPPOFirmwareTool-Source.zip'
         portable = staging/'OPPOFirmwareTool-Windows-x64.zip'
-        zip_dir(ROOT, source, lambda p: include_source(p, release.relative_to(ROOT)))
+        zip_source(ROOT, source, members, report_file)
         verify_frozen_sources(target, source)
-        zip_dir(target, portable)
+        zip_portable(target, portable, members)
         hashes = []
         for package in (source, portable):
-            verify_archive(package, report, runtime_digests if package == portable else None)
+            verify_archive(package, report, tool_hashes | (runtime_digests if package == portable else {}))
             with package.open('rb') as archive:
                 hashes.append(stream_sha256(archive) + '  ' + package.name)
         sums = staging/'SHA256SUMS.txt'

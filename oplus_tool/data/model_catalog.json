@@ -1,8 +1,8 @@
 {
   "source": "https://storage.googleapis.com/play_public/supported_devices.csv",
   "source_help": "https://support.google.com/googleplay/answer/1727131",
-  "retrieved_at": "2026-11-14T04:22:39+00:00",
-  "source_sha256": "50ce70017856456ec890b5e9f02e080d19754fcacf9168a346d0c0fe640bc0de",
+  "retrieved_at": "2026-12-02T19:35:40+00:00",
+  "source_sha256": "ccec31f1b8c04135e686f0caa3c65a26048b9abfa6ce06f77dd5153c91d87a15",
   "note": "Public identity facts only; inclusion does not guarantee payload OTA availability. Region is a suggested default and is editable.",
   "models": [
     {
@@ -3984,6 +3984,17 @@
     },
     {
       "brand": "OPPO",
+      "model": "OPD2512",
+      "names": [
+        "OPPO Pad 5 Pro"
+      ],
+      "codenames": [
+        "OP6579L1"
+      ],
+      "region": ""
+    },
+    {
+      "brand": "OPPO",
       "model": "OPD2515",
       "names": [
         "OPPO Pad Mini"
@@ -4017,6 +4028,28 @@
     },
     {
       "brand": "OPPO",
+      "model": "OPD2604",
+      "names": [
+        "OPPO Pad 6 F/Pad 6 F Matte Display Edition"
+      ],
+      "codenames": [
+        "OP692CL1"
+      ],
+      "region": ""
+    },
+    {
+      "brand": "OPPO",
+      "model": "OPD2605",
+      "names": [
+        "OPPO Pad 6 F/Pad 6 F Matte Display Edition"
+      ],
+      "codenames": [
+        "OP692CL1"
+      ],
+      "region": ""
+    },
+    {
+      "brand": "OPPO",
       "model": "OPD2613",
       "names": [
         "OPPO Pad Air6"
@@ -4034,6 +4067,17 @@
       ],
       "codenames": [
         "OP6930L1"
+      ],
+      "region": ""
+    },
+    {
+      "brand": "OPPO",
+      "model": "OPD2615",
+      "names": [
+        "OPPO Pad 6 F Lite Edition"
+      ],
+      "codenames": [
+        "OP692CL1"
       ],
       "region": ""
     },
@@ -4111,17 +4155,6 @@
       ],
       "codenames": [
         "OP628FL1"
-      ],
-      "region": ""
-    },
-    {
-      "brand": "OPPO",
-      "model": "OPG09",
-      "names": [
-        "OPPO Find X10"
-      ],
-      "codenames": [
-        "OP6659L1"
       ],
       "region": ""
     },
@@ -9106,6 +9139,39 @@
       ],
       "codenames": [
         "OP657AL1"
+      ],
+      "region": ""
+    },
+    {
+      "brand": "OnePlus",
+      "model": "OPD2607",
+      "names": [
+        "OnePlus Pad Go 2r"
+      ],
+      "codenames": [
+        "OP695CL1"
+      ],
+      "region": ""
+    },
+    {
+      "brand": "OnePlus",
+      "model": "OPD2608",
+      "names": [
+        "OnePlus Pad Go 2r"
+      ],
+      "codenames": [
+        "OP695CL1"
+      ],
+      "region": ""
+    },
+    {
+      "brand": "OnePlus",
+      "model": "OPD2621",
+      "names": [
+        "OnePlus Pad Go 2r Lite Edition"
+      ],
+      "codenames": [
+        "OP695CL1"
       ],
       "region": ""
     },

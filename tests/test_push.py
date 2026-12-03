@@ -8,8 +8,8 @@ class PushTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.fake_pkg = self.root / 'downgrade.ozip'
-        self.fake_pkg.write_bytes(b'PK\x03\x04' + b'0' * 1024)
+        self.fake_pkg = self.root / 'downloaded-as-zip.zip'
+        self.fake_pkg.write_bytes(b'OPPOENCRYPT!' + b'0' * 1024)
 
     def tearDown(self):
         self.tmp.cleanup()

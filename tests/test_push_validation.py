@@ -28,9 +28,11 @@ class PushValidationTests(unittest.TestCase):
         minimum.start()
         self.addCleanup(minimum.stop)
 
-    def archive(self, metadata, payload=None):
+    def archive(self, metadata, payload=None, binary_metadata=None):
         with zipfile.ZipFile(self.path, "w") as archive:
             archive.writestr("META-INF/com/android/metadata", metadata)
+            if binary_metadata is not None:
+                archive.writestr("META-INF/com/android/metadata.pb", binary_metadata)
             archive.writestr("payload.bin", self.payload if payload is None else payload)
 
     def validate(self, record=None):
@@ -63,6 +65,18 @@ class PushValidationTests(unittest.TestCase):
                 self.archive(meta)
                 with self.assertRaisesRegex(ValueError, expected):
                     self.validate()
+
+    def test_product_model_and_binary_source_metadata_are_checked(self):
+        self.archive("pre-device=PHY110\nproduct_name=PKB110")
+        with self.assertRaisesRegex(ValueError, "产品型号"):
+            self.validate()
+        self.archive("pre-device=PHY110\npre-device=PHY110")
+        with self.assertRaisesRegex(ValueError, "重复字段"):
+            self.validate()
+        precondition = payload.pack_fields([(1, 2, b"OP565FL1"), (3, 2, b"1234")])
+        self.archive("pre-device=PHY110", binary_metadata=payload.pack_fields([(1, 0, 1), (5, 2, precondition)]))
+        with self.assertRaisesRegex(ValueError, "源版本"):
+            self.validate()
 
     def test_unreadable_or_incremental_payload_stops_before_device_writes(self):
         props = "[ro.product.brand]: [OPPO]\n[ro.product.model]: [PHY110]"
@@ -110,6 +124,8 @@ class PushValidationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.validate()
         self.archive(f"pre-device=OP4C2DL1\npost-build={other}|{actual}")
+        self.assertEqual(self.validate(), hashlib.sha256(self.path.read_bytes()).hexdigest())
+        self.archive("pre-device=OP4C2DL1\nproduct_name=CPH2009")
         self.assertEqual(self.validate(), hashlib.sha256(self.path.read_bytes()).hexdigest())
 
     def test_opaque_package_requires_device_scoped_downgrade_digest(self):

@@ -6,7 +6,7 @@ Windows 桌面固件查询、下载与 OTA payload 镜像提取工具。界面�
 
 ![手动选择机型并自动填入查询参数](docs/previews/v1.0.3-manual.png)
 
-当前版本 **v1.0.8**。本版修复 Windows 便携包缺少 TLS 运行时文件、导致固件查询全部报连接失败的问题。离线自检会加载证书，发布验证还会从解压后的便携程序实际查询 Find X7 Ultra 固件。独立社区项目，与 OPPO 官方无隶属关系。
+当前版本 **v1.0.9**。本版修复固件链接刷新、断点续传、在线解包和 ADB 设备切换问题，并将公开机型目录更新至 1,191 条。Windows 便携包发布前会执行离线自检和真实 OTA HTTPS 查询。独立社区项目，与 OPPO 官方无隶属关系。
 
 ## 运行
 
@@ -16,7 +16,7 @@ Windows 桌面固件查询、下载与 OTA payload 镜像提取工具。界面�
 2. 默认在连接后查询固件。可取消自动查询，或在“设备与参数”补填 GUID、DUID、项目号、OTA 版本、组件基线和查询分支，再点击“查询全部可见固件”。已 root 的设备可手动点击“尝试 root 获取 GUID 和 DUID”自动填入标识；如果手机弹出 root 授权，请在手机上处理。启动、刷新设备和查询固件均不会主动使用 root。
 3. 在“固件获取”依次选择发布类型、ColorOS 大版本、全量/增量类型；关键词可搜索版本、OTA、组件和安装基线。记录按日期倒序排列。同一版本的全量与增量包分别保留。
 4. 单击列表中的包版本可复制 OTA 名称；单击链接或“复制链接”复制下载地址。“刷新此包链接”重新执行该包的原始查询。若服务器已撤下该版本，会明确提示无法续签。
-5. 点击“下载完整固件”，选择保存位置。下载使用 `.part` 断点文件；再次选同一文件名可续传。校验通过后才发布最终 ZIP。哈希失败时保留临时文件并提示换用新文件名。
+5. 点击“下载完整固件”，选择保存位置。下载使用 `.part` 断点文件。再次选择同一文件名时，会核验服务器返回的对象标识后续传，或重新下载。校验通过后才发布最终 ZIP / OZIP。哈希失败时会保留临时文件供检查。
 6. 本地解包：在“镜像解包”选择 OTA ZIP 或 `payload.bin`，读取镜像清单，选择输出目录并勾选镜像。
 7. 在线解包：点击固件列表里的“在线选择镜像”，或在解包页按类型、ColorOS 版本、关键词选择在线固件，也可粘贴直链。读取清单后选择一个、多个或全部镜像，指定输出目录。
 8. 增量分区还需要对应基线版本的原始 `分区名.img` 目录。程序会先验证基线大小和 SHA256，再执行合成。输出目录应为空，已有同名镜像时会拒绝覆盖。
@@ -49,9 +49,9 @@ Windows 桌面固件查询、下载与 OTA payload 镜像提取工具。界面�
 | 引擎 | 使用方式 | 校验 |
 |---|---|---|
 | ssut 2.1.0 | 本地 ZIP/bin；在线按范围取得所选操作数据；增量合成 | 保留引擎默认操作/基线/镜像校验，并再次核验输出 SHA256 |
-| xishang v0.1.6 | 原生 HTTP Range 在线提取及本地提取 | 工作台独立核验输出大小与 manifest SHA256 |
+| xishang v0.1.6 | 无源镜像依赖的分区，本地或原生 HTTP Range 在线提取 | 工作台独立核验输出大小与 manifest SHA256 |
 
-自动模式对本地及增量使用 ssut；普通在线提取优先使用 xishang，启动或读取失败时退回 ssut 按需提取。可以手动选择引擎或指定替换路径。发布包的 xishang 为上游 Windows amd64-v3 构建，较老 CPU 请选 ssut。
+自动模式对本地及依赖源镜像的分区使用 ssut。具备目标 SHA-256、且操作受支持的在线分区优先使用 xishang；如果引擎不可用、读取失败或输出校验失败，会切换到 ssut 按需提取。可以手动选择引擎或指定替换路径。发布包的 xishang 为上游 Windows amd64-v3 构建，较老 CPU 请选 ssut。
 
 在线 ssut 提取会生成仅含所选分区数据的临时 payload，重排数据偏移，保留操作和目标镜像哈希，删除不再适用的 metadata 签名。它只是解包中间文件，不是可安装固件；本工具核验完整性，不验证固件签名信任链。
 
@@ -66,20 +66,25 @@ Windows 桌面固件查询、下载与 OTA payload 镜像提取工具。界面�
 ## 源码运行与构建
 
 ```powershell
-python -m pip install -r requirements.txt
-python setup_tools.py
-python app.py
-python -m unittest discover -s tests -v
-python build.py
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe setup_tools.py
+.\.venv\Scripts\python.exe app.py
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe build.py
 ```
+
+也可以双击 `启动源码版.bat` 启动，脚本会优先使用项目的 `.venv`。构建输出在 `release/`，包含源码 ZIP、Windows 便携 ZIP 和 `SHA256SUMS.txt`。
 
 发布前在 Windows 上运行下面的联网回归。脚本从指定 ZIP 解压出便携程序，并由其中的 EXE 向国行 OTA 服务发起一次 Find X7 Ultra F 分支公开查询。无需连接手机。报告区分拿到固件记录和服务端明确返回本次无可见更新，连接或解析失败时脚本以非零状态退出。
 
 ```powershell
-python scripts/test_portable_https.py release/OPPOFirmwareTool-Windows-x64.zip
+.\.venv\Scripts\python.exe scripts/test_portable_https.py release/OPPOFirmwareTool-Windows-x64.zip
 ```
 
-ADB 已附带。也可将 Android 官方 platform-tools 的 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 放到 `tools`，或在界面指定路径。`setup_tools.py` 下载锁定版本引擎，并核验 ssut 发布方提供的 checksum；xishang 发布没有独立 checksum，记录通过 HTTPS 获取文件的本地 SHA256。请查看 `tools/versions.json`。
+在线解包回归可运行 `.\.venv\Scripts\python.exe verify_online.py`。脚本通过公开 OTA 接口获取新链接，使用两套引擎按范围提取 `init_boot`，把 SHA-256 核验报告保存到 `verification/`。
+
+ADB 已附带。也可将 Android 官方 platform-tools 的 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 放到 `tools`，或在界面指定路径。`setup_tools.py` 校验已安装的解包引擎，需要恢复时按 `tools/versions.json` 下载锁定版本，核验下载档案和可执行文件的 SHA-256。加上 `--force` 可重新下载核验。
 
 ## 鸣谢与参考项目 (Acknowledgments)
 
@@ -92,7 +97,7 @@ ADB 已附带。也可将 Android 官方 platform-tools 的 `adb.exe`、`AdbWinA
 - **[payload-dumper-go](https://github.com/xishang0128/payload-dumper-go)**（作者：**xishang0128** 及贡献者，GPL-3.0）  
   原生 HTTP Range 在线解包实现，为免下载完整大包直接提取关键分区镜像提供了重要支持。
 - **[Google Play Supported Devices](https://support.google.com/googleplay/answer/1727131)**  
-  提供 1,185 款 OPPO、一加、realme 官方公开设备名称、型号与代号的基础公开数据源。
+  提供 1,191 条 OPPO、一加、realme 公开机型的名称、型号和设备代号。
 - **ColorOS 官方升级助手逆向成果及社区玩机先驱**  
   官方降级协议通道、`DataSharedProvider` 本地安装标记注入机制以及伴生 APK 的通信协议逆向分析支持。
 - **[Android Open Source Project (AOSP)](https://source.android.com/) & Platform Tools**  

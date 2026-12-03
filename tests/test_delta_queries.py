@@ -2,6 +2,7 @@ import json
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from oplus_tool import tracker
@@ -41,6 +42,16 @@ class DeltaQueryTests(unittest.TestCase):
         delta=[cfg for _,cfg in jobs if cfg.components_input]
         self.assertEqual({cfg.guid for cfg in delta},{'0'*64,options.guid})
         self.assertEqual(len(delta),10)
+    def test_default_nvid_aliases_are_one_baseline_and_components_need_a_source(self):
+        options = replace(self.options(), nvid='')
+        profiles = [dict(model=MODEL, region='cn', ota=OLD, components=OLD_COMPONENTS, nvid=nv)
+                    for nv in ('', '10010111')]
+        jobs = tracker.build_queries(options, profiles)
+        self.assertEqual(sum(cfg.ota_version==OLD and bool(cfg.components_input) for _, cfg in jobs), 5)
+        with self.assertRaisesRegex(ValueError, '源 OTA'):
+            tracker.build_queries(replace(options, ota=''))
+        with self.assertRaisesRegex(ValueError, '同一组件'):
+            tracker.build_queries(replace(options, components='System:one,System:two'))
     def test_refresh_public_delta_does_not_switch_to_device_endpoint(self):
         from oplus_tool.catalog import Package
         options=self.options();options.guid='a1'*32

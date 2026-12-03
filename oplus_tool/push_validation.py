@@ -12,6 +12,47 @@ from .ota_signature import verify_device_ota_signature
 
 MIN_PACKAGE_SIZE = 50 * 1024 * 1024
 BLOCK_SIZE = 4 * 1024 * 1024
+MAX_METADATA_SIZE = 2 * 1024 * 1024
+
+
+def package_suffix(path):
+    """Use the container signature because the saved filename may be user-selected."""
+    with Path(path).open("rb") as source:
+        header = source.read(16)
+    if header.startswith((b"OPPOENCRYPT!", b"OZIP")):
+        return ".ozip"
+    if header.startswith(b"PK\x03\x04"):
+        return ".zip"
+    raise ValueError("文件头不是可识别的 ZIP/OZIP 固件。")
+
+
+def _zip_entry(archive, name, *, required=False):
+    entries = [entry for entry in archive.infolist() if entry.filename == name]
+    if not entries and not required:
+        return None
+    if len(entries) != 1 or entries[0].file_size > MAX_METADATA_SIZE:
+        raise ValueError(f"固件需要可核验且唯一的 {name}")
+    return archive.read(entries[0])
+
+
+def _parse_properties(raw):
+    properties = {}
+    for line in raw.decode("utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if not separator:
+            continue
+        if key in properties:
+            raise ValueError(f"固件元数据包含重复字段：{key}")
+        properties[key] = value
+    return properties
+
+
+def read_zip_metadata(archive):
+    for name in ("META-INF/com/android/metadata", "metadata"):
+        raw = _zip_entry(archive, name)
+        if raw is not None:
+            return _parse_properties(raw)
+    return {}
 
 
 def _check_device_metadata(meta, model, codename, profiles, matched_record):
@@ -20,6 +61,10 @@ def _check_device_metadata(meta, model, codename, profiles, matched_record):
     if devices and devices.isdisjoint(accepted):
         return "OTA 元数据与设备机型不匹配。"
     model_codes = {profile.model.upper() for profile in profiles}
+    named_models = {meta.get("product_name", "").strip().upper(),
+                    meta.get("ota-id", "").partition("_")[0].strip().upper()} & (model_codes | {model})
+    if named_models - {model}:
+        return "OTA 元数据中的产品型号与设备机型不匹配。"
     products = []
     for item in meta.get("post-build", "").upper().split("|"):
         if not item:
@@ -37,16 +82,15 @@ def _check_device_metadata(meta, model, codename, profiles, matched_record):
         return "OTA 构建指纹与设备机型不匹配。"
     shared = any(profile.model.upper() != model and
                  codename in (code.upper() for code in profile.codenames) for profile in profiles)
-    if (devices or products) and (model in devices or model in products or not shared):
+    if model in named_models or ((devices or products) and (model in devices or model in products or not shared)):
         return ""
     if matched_record:
         return ""
     return "无法从此包唯一核实适用机型，请选择本机型带校验值的官方降级记录。"
 
 
-def _check_current_build_preview(path, info, device, custom_adb, cancel, progress):
+def _check_current_build_preview(path, archive, info, meta, binary, device, custom_adb, cancel, progress):
     """A source-independent partial package may be previewed on its exact signed target build."""
-    meta = info.metadata
     expected = {
         "ota-type": "AB", "product_name": device.model, "pre-device": device.codename,
         "post-build": device.props.get("ro.build.fingerprint"),
@@ -71,16 +115,7 @@ def _check_current_build_preview(path, info, device, custom_adb, cancel, progres
             or any(n in (4, 5, 9) for n, _, _ in payload.fields(op["raw"]))
             for partition in info.partitions for op in partition.operations):
         raise ValueError("部分分区包包含未知操作或操作引用了源分区。")
-    with zipfile.ZipFile(path) as archive:
-        def small_entry(name):
-            entries = [e for e in archive.infolist() if e.filename == name]
-            if len(entries) != 1 or entries[0].file_size > 2 * 1024 * 1024:
-                raise ValueError(f"同版本预览需要可核验且唯一的 {name}")
-            return archive.read(entries[0])
-
-        props = dict(line.split("=", 1) for line in small_entry("payload_properties.txt").decode().splitlines()
-                     if "=" in line)
-        binary = payload.fields(small_entry("META-INF/com/android/metadata.pb"))
+    props = _parse_properties(_zip_entry(archive, "payload_properties.txt", required=True))
     for source, flags in ((meta, ("wipe", "ota-wipe", "ota-downgrade", "spl-downgrade", "ota-retrofit-dynamic-partitions",
                                  "forbid_ota_local_update")),
                           (props, ("POWERWASH", "forbid_ota_local_update", "oplus_update_engine_verify_disable"))):
@@ -88,13 +123,14 @@ def _check_current_build_preview(path, info, device, custom_adb, cancel, progres
             raise ValueError("部分分区包声明清除数据、降级或限制本地校验。")
     # AOSP OtaMetadata: local preview must agree with both the text and the
     # protobuf consumed by Android, including its pre/postconditions.
-    if [v for n, _, v in binary if n == 1] != [1] or any(v for n, _, v in binary if n in (2, 3, 7, 9)):
+    if [(wire, value) for n, wire, value in binary if n == 1] != [(0, 1)] or any(
+            wire != 0 or value for n, wire, value in binary if n in (2, 3, 7, 9)):
         raise ValueError("二进制 OTA 元数据声明特殊更新或清除数据。")
-    conditions = {n: [value for field, _, value in binary if field == n] for n in (5, 6)}
-    if any(len(values) != 1 for values in conditions.values()):
+    conditions = {n: [(wire, value) for field, wire, value in binary if field == n] for n in (5, 6)}
+    if any(len(values) != 1 or values[0][0] != 2 for values in conditions.values()):
         raise ValueError("二进制 OTA 元数据缺少唯一的源或目标构建条件。")
-    pre = payload.fields(conditions[5][0])
-    post = payload.fields(conditions[6][0])
+    pre = payload.fields(conditions[5][0][1])
+    post = payload.fields(conditions[6][0][1])
     if pre != [(1, 2, device.codename.encode())] or props.get("ota_target_version", device.ota) != device.ota:
         raise ValueError("二进制 OTA 元数据或 payload 属性与当前设备构建不匹配。")
     target = {1: device.codename.encode(), 2: expected["post-build"].encode(),
@@ -102,11 +138,12 @@ def _check_current_build_preview(path, info, device, custom_adb, cancel, progres
               5: device.props.get("ro.build.version.sdk", "").encode(),
               6: device.props.get("ro.build.version.security_patch", "").encode()}
     for field, expected_value in target.items():
-        values = [v for n, _, v in post if n == field]
+        values = [(wire, value) for n, wire, value in post if n == field]
         if field == 4:
             # DeviceState.timestamp is a varint, while getprop returns text.
-            values = [str(v) for v in values]
-        if (field in (2, 3) or values) and (not expected_value or values != [expected_value]):
+            values = [(wire, str(value)) for wire, value in values]
+        expected_wire = 0 if field == 4 else 2
+        if (field in (2, 3) or values) and (not expected_value or values != [(expected_wire, expected_value)]):
             raise ValueError("二进制 OTA 目标机型、指纹、版本或安全补丁与当前设备不匹配。")
     return verify_device_ota_signature(path, device.serial, custom_adb, cancel, progress)
 
@@ -125,7 +162,8 @@ def _inspect(local_package, target_device_model, codename, record, cancel, curre
     verified_digest = None
     if not path.is_file():
         return None, [f"固件文件不存在：{path}"]
-    if path.stat().st_size < MIN_PACKAGE_SIZE:
+    size = path.stat().st_size
+    if size < MIN_PACKAGE_SIZE:
         return None, ["固件文件过小，不能作为完整系统包推送。"]
     if not model:
         return None, ["无法核实当前连接设备的型号，请刷新设备后再试。"]
@@ -134,7 +172,7 @@ def _inspect(local_package, target_device_model, codename, record, cancel, curre
             return None, [f"目录记录与设备机型不匹配：{record.model} / {model}。"]
         if record.kind in ("补丁包", "增量包"):
             return None, [f"{record.kind}不能通过整机降级入口推送。"]
-        if record.size and path.stat().st_size != record.size:
+        if record.size and size != record.size:
             return None, ["文件大小与所选固件记录不一致。"]
 
     # Only interpret a known model code as such. A user may rename the package.
@@ -150,31 +188,32 @@ def _inspect(local_package, target_device_model, codename, record, cancel, curre
                       and bool(record.md5 or record.sha256))
     need_record = "无法从此包核实适用机型和包类型。请从本机型带校验值的官方降级记录中选择该文件。"
     try:
-        with path.open("rb") as source:
-            header = source.read(16)
-        if header.startswith((b"OPPOENCRYPT!", b"OZIP")):
+        if package_suffix(path) == ".ozip":
             return None, [] if matched_record else [need_record]
-        if not header.startswith(b"PK\x03\x04"):
-            return None, ["文件头不是可识别的 ZIP/OZIP 固件。"]
         with zipfile.ZipFile(path) as archive:
             has_payload = any(i.filename.replace("\\", "/").split("/")[-1] == "payload.bin"
                               for i in archive.infolist())
-        if not has_payload:
-            return None, [] if matched_record else [need_record]
-        info = payload.inspect(str(path), cancel)
-        meta = info.metadata
-        has_baseline = any(p.has_old_info for p in info.partitions)
-        if (info.is_delta or has_baseline or meta.get("pre-build") or meta.get("pre-build-incremental")
-                or meta.get("ota-type", "").upper() == "BRICK"):
-            return None, ["引用源分区、限定源版本或要求销毁数据的包不能作为全量降级包。"]
-        if info.partial_update or info.minor_version:
-            if (not info.partial_update or current_device is None or
-                    (record is not None and (record.channel == "降级包" or record.recipe.get("downgrade")))):
-                return None, ["部分分区包或非零 minor_version 的包不能作为全量降级包。"]
-            verified_digest = _check_current_build_preview(path, info, current_device, custom_adb, cancel, progress)
-        error = _check_device_metadata(meta, model, codename.upper(), profiles, matched_record)
-        if error:
-            return None, [error]
+            if not has_payload:
+                return None, [] if matched_record else [need_record]
+            meta = read_zip_metadata(archive)
+            binary = payload.fields(_zip_entry(archive, "META-INF/com/android/metadata.pb") or b"")
+            binary_sources = [payload.fields(value) for n, wire, value in binary if n == 5 and wire == 2]
+            requires_source = any(n in (2, 3, 7) and value for source in binary_sources for n, _, value in source)
+            info = payload.inspect(str(path), cancel)
+            has_baseline = any(p.has_old_info for p in info.partitions)
+            if (info.is_delta or has_baseline or meta.get("pre-build") or meta.get("pre-build-incremental")
+                    or requires_source or meta.get("ota-type", "").upper() == "BRICK"
+                    or (1, 0, 3) in binary):
+                return None, ["引用源分区、限定源版本或要求销毁数据的包不能作为全量降级包。"]
+            error = _check_device_metadata(meta, model, codename.upper(), profiles, matched_record)
+            if error:
+                return None, [error]
+            if info.partial_update or info.minor_version:
+                if (not info.partial_update or current_device is None or
+                        (record is not None and (record.channel == "降级包" or record.recipe.get("downgrade")))):
+                    return None, ["部分分区包或非零 minor_version 的包不能作为全量降级包。"]
+                verified_digest = _check_current_build_preview(path, archive, info, meta, binary,
+                                                                current_device, custom_adb, cancel, progress)
     except Cancelled:
         raise
     except Exception as exc:
@@ -216,15 +255,19 @@ def validate_push_source(path, device, record=None, cancel=None, progress=None, 
     # Without a published digest, read the entries to the end so that ZIP CRC
     # errors in partition data are detected even when the manifest is readable.
     if not (record and (record.md5 or record.sha256)):
-        if progress:
-            progress(0, 0, "正在核验固件 ZIP 的 CRC…")
         try:
             with zipfile.ZipFile(path) as archive:
-                for entry in archive.infolist():
+                entries = archive.infolist()
+                total = sum(entry.file_size for entry in entries)
+                done = 0
+                for entry in entries:
                     with archive.open(entry) as data:
-                        while data.read(BLOCK_SIZE):
+                        while chunk := data.read(BLOCK_SIZE):
                             if cancel is not None:
                                 check_cancel(cancel)
+                            done += len(chunk)
+                            if progress:
+                                progress(done, total, "正在核验固件 ZIP 的 CRC…")
         except zipfile.BadZipFile as exc:
             raise ValueError(f"ZIP 完整性检查失败：{exc}") from exc
     final = path.stat()

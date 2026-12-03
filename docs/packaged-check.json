@@ -1,9 +1,9 @@
 {
   "ok": true,
-  "version": "1.0.8",
+  "version": "1.0.9",
   "tls_context_verified": true,
   "bundled_baseline_profiles": 2,
-  "bundled_model_profiles": 1185,
+  "bundled_model_profiles": 1191,
   "manual_model_selection": true,
   "gui_version_matches": true,
   "opex_patch_support": true,

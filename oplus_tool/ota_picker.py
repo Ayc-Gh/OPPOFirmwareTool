@@ -5,6 +5,7 @@ import re
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from decimal import Decimal
 from pathlib import PurePosixPath
 
 from .adb import command
@@ -69,7 +70,7 @@ def _preview(root, package, expected_size, expected_version):
         raise RuntimeError(f"更新器显示的固件版本与推送包不符：{detail}")
     scale = 1024 ** ("B", "KB", "MB", "GB", "TB").index(unit.upper())
     decimals = len(amount.partition(".")[2])
-    if abs(float(amount) - expected_size / scale) > 0.5 * 10 ** -decimals:
+    if abs(Decimal(amount) * scale - expected_size) > Decimal(".5").scaleb(-decimals) * scale:
         raise RuntimeError(f"更新器显示的固件大小与推送包不符：{detail}")
     return detail
 
@@ -212,6 +213,7 @@ class LocalUpdatePicker:
             _, h = self.dimensions(root)
             # The directory name must be in a header, not another file-list row.
             in_folder = any(n.get("package") == FILE_MANAGER and not n.get("resource-id")
+                            and n.get("visible-to-user") != "false"
                             and n.get("text", "").replace("\n", "") == directory and _bounds(n)[3] < h * .30
                             for n in root.iter("node"))
             if in_folder:
@@ -229,16 +231,20 @@ class LocalUpdatePicker:
         if expected_size <= 0:
             raise ValueError("手机固件大小无效。")
         entries = (preferred_entry, LEGACY_ENTRY if preferred_entry == MODERN_ENTRY else MODERN_ENTRY)
+        missing_activity = ("does not exist", "unable to resolve")
         for entry in entries:
             try:
                 display = ("--display", "0") if preferred_entry == MODERN_ENTRY else ()
                 out = self.adb("shell", "am", "start", "-W", *display, "-a", "android.intent.action.MAIN", "-n", entry)
             except RuntimeError as exc:
-                if "does not exist" in str(exc) or "unable to resolve" in str(exc):
+                if any(reason in str(exc).casefold() for reason in missing_activity):
                     continue
                 raise
+            if any(reason in out.casefold() for reason in missing_activity):
+                continue
             if re.search(r"^Status:\s*ok\s*$", out, re.M | re.I) and not re.search(r"\b(error|exception)\b", out, re.I):
                 break
+            raise RuntimeError("无法确认系统更新入口已唤起。")
         else:
             raise RuntimeError("两个系统更新入口均未能唤起。")
         package = entry.split("/")[0]

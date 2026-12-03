@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path, PurePosixPath
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -19,7 +20,9 @@ class TransferTests(unittest.TestCase):
         self.phone = root / "sdcard"
         self.phone.mkdir()
         self.local = root / "firmware.zip"
-        self.local.write_bytes(b"new firmware")
+        with zipfile.ZipFile(self.local, "w") as archive:
+            archive.writestr("META-INF/com/android/metadata", "version_name=PHY110_17.0.0.100\n")
+        self.local_bytes = self.local.read_bytes()
         self.original = self.phone / self.local.name
         self.original.write_bytes(b"original firmware")
         self.commands = []
@@ -130,8 +133,8 @@ class TransferTests(unittest.TestCase):
             self.run_push(progress=progress)
         self.assertEqual(self.trigger.call_count, 2)
         self.assertEqual(self.original.read_bytes(), b"original firmware")
-        self.assertEqual(first.read_bytes(), b"new firmware")
-        self.assertEqual(second.read_bytes(), b"new firmware")
+        self.assertEqual(first.read_bytes(), self.local_bytes)
+        self.assertEqual(second.read_bytes(), self.local_bytes)
         self.assertFalse(self.transfers[-1].parent.exists())
 
     def test_directory_collision_never_writes_or_cleans_existing_files(self):
@@ -161,7 +164,7 @@ class TransferTests(unittest.TestCase):
             self.run_push()
         first, second = self.transfers
         self.assertFalse(first.parent.exists())
-        self.assertEqual(second.read_bytes(), b"new firmware")
+        self.assertEqual(second.read_bytes(), self.local_bytes)
         self.assertEqual(self.device_path(self.trigger.call_args.args[1]), second)
         self.trigger.assert_called_once()
         self.assertEqual(self.original.read_bytes(), b"original firmware")
@@ -261,3 +264,10 @@ class UpdaterStatusTests(unittest.TestCase):
                 push.trigger_downgrade("SERIAL", path, log=messages.append, expected_size=1024)
         self.assertEqual(attempts, [push.MODERN_ENTRY, push.LEGACY_ENTRY])
         self.assertFalse(any("成功唤起" in message for message in messages))
+
+    def test_uncertain_activity_launch_does_not_launch_another_updater(self):
+        path = "/sdcard/OPPOFirmwareTool-" + "1" * 32 + "/firmware.zip"
+        with patch("oplus_tool.ota_picker.command", return_value="Status: timeout") as adb:
+            with self.assertRaisesRegex(RuntimeError, "无法确认系统更新入口"):
+                push.trigger_downgrade("SERIAL", path, expected_size=1024)
+        adb.assert_called_once()

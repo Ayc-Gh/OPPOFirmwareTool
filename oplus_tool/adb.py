@@ -5,10 +5,12 @@ import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
-from .common import RESOURCE, HOME, CREATE_NO_WINDOW, Cancelled
+from vendor.oplus_tracker.config import OTA_REGION_CONFIG
+from .common import RESOURCE, HOME, CREATE_NO_WINDOW, Cancelled, check_cancel
 
 GUID_FILE = '/data/system/openid_config.xml'
 DUID_FILE = '/data/user/0/com.oplus.ota/shared_prefs/cache.xml'
+NV_REGIONS = {config['carrier_id']: region for region, config in OTA_REGION_CONFIG.items() if 'carrier_id' in config}
 
 @dataclass
 class RootIdentifiers:
@@ -89,8 +91,8 @@ class Device:
     project: str = ''
     nvid: str = ''
     brand: str = ''
-    guid: str = ''
-    duid: str = ''
+    guid: str = field(default='', repr=False)
+    duid: str = field(default='', repr=False)
     hardware_serial: str = ''
     components: str = ''
     state: str = 'device'
@@ -101,8 +103,12 @@ class Device:
         return f'{self.name or self.model or "OPlus 设备"} · {self.serial} [{self.state}]'
 
 def adb_path(custom='') -> str:
-    candidates = [Path(custom)] if custom else []
-    candidates += [RESOURCE / 'tools/adb.exe', HOME / 'tools/adb.exe', HOME.parent / 'platform-tools/adb.exe']
+    if custom:
+        path = Path(custom).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f'设置中指定的 ADB 文件不存在：{path}')
+        return str(path.resolve())
+    candidates = [RESOURCE / 'tools/adb.exe', HOME / 'tools/adb.exe', HOME.parent / 'platform-tools/adb.exe']
     for path in candidates:
         if path.is_file():
             return str(path)
@@ -133,8 +139,7 @@ def device_from_props(serial, p):
     nvid = first('ro.build.oplus_nv_id', 'ro.boot.oplus_nv_id', 'ro.oppo.oplus_nv_id')
     mark = first('ro.vendor.oplus.regionmark', 'ro.oplus.pipeline.region', 'persist.sys.oplus.region', 'ro.oppo.regionmark').lower()
     region_map = {'cn':'cn', 'china':'cn', 'eu':'eu', 'eea':'eu', 'india':'in', 'in':'in', 'export':'sg', 'global':'gl', 'oversea':'sg'}
-    nvid_map = {'10010111':'cn', '10011000':'cn_cmcc', '01000100':'eu', '00011011':'in', '01011010':'sg', '10100111':'gl'}
-    region = nvid_map.get(nvid) or region_map.get(mark, mark)
+    region = NV_REGIONS.get(nvid) or region_map.get(mark, mark)
     # Regional SKU, never infer OTA region from the user-selected UI language.
     if not region:
         display = first('ro.build.display.id').upper()
@@ -154,21 +159,37 @@ def device_from_props(serial, p):
                   duid=first('persist.sys.oplus.duid', 'ro.oplus.duid'),
                   hardware_serial=first('ro.serialno','ro.boot.serialno') or serial, components=','.join(comp), props=p)
 
-def scan(custom=''):
+def scan(custom='', *, cancel=None):
     devices, notes = [], []
-    for line in command(['devices', '-l'], custom).splitlines()[1:]:
+    if cancel is not None:
+        check_cancel(cancel)
+    output = command(['devices', '-l'], custom)
+    _, separator, rows = output.partition('List of devices attached')
+    if not separator:
+        raise RuntimeError('ADB 未返回设备列表，请核对设置中的 ADB 路径。')
+    for line in rows.splitlines():
+        if cancel is not None:
+            check_cancel(cancel)
         fields = line.split()
-        if len(fields) < 2:
+        if len(fields) < 2 or fields[0] == '*':
             continue
         serial, state = fields[:2]
         if state != 'device':
+            if state == 'no' and fields[2:3] == ['permissions']:
+                state = 'no permissions'
             notes.append(f'{serial}: {state}（请在手机授权 USB 调试或重新连接）')
             continue
         try:
             p = parse_props(command(['-s', serial, 'shell', 'getprop'], custom))
-            device = device_from_props(serial, p)
-            if device:
-                devices.append(device)
         except Exception as e:
             notes.append(f'{serial}: {e}')
+            continue
+        if not p:
+            notes.append(f'{serial}: 无法读取设备属性。')
+            continue
+        device = device_from_props(serial, p)
+        if device:
+            devices.append(device)
+    if cancel is not None:
+        check_cancel(cancel)
     return devices, notes

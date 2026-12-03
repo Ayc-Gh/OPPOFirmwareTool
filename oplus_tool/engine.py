@@ -7,8 +7,8 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from .common import RESOURCE, HOME, CREATE_NO_WINDOW, Cancelled, check_cancel, file_hash, atomic_json
-from .payload import SSUT_UNSUPPORTED,XISHANG_SUPPORTED,stage_subset
+from .common import RESOURCE, HOME, CREATE_NO_WINDOW, check_cancel, file_hash, atomic_json
+from .payload import OP_NAMES, SSUT_SUPPORTED, XISHANG_SUPPORTED, stage_local_payload, stage_subset, verify_source
 
 def engine_path(engine,custom=''):
     filename='payload-dumper-go.exe' if engine=='ssut' else 'payload-dumper-xishang.exe'
@@ -18,6 +18,7 @@ def engine_path(engine,custom=''):
     raise FileNotFoundError(f'未找到 {engine} 引擎。请在设置中指定路径，或运行 setup_tools.py。')
 
 def run_process(args,cancel,progress,log,parts):
+    check_cancel(cancel)
     proc=subprocess.Popen([str(a) for a in args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
                           stdin=subprocess.DEVNULL,creationflags=CREATE_NO_WINDOW)
     lines=queue.Queue();tail=[];percents={p:0 for p in parts}
@@ -51,18 +52,119 @@ def run_process(args,cancel,progress,log,parts):
             except subprocess.TimeoutExpired:proc.kill();proc.wait()
         proc.stdout.close();worker.join(timeout=2)
 
+
+def _needs_local_stage(info):
+    return not info.remote and (info.compressed or '\\' in info.payload_entry)
+
+
+def _run_engine(choice, info, names, selected, tmp, output, old_dir, cancel, progress, log, paths):
+    image_dir = tmp / 'images'
+    staging = 0
+    if choice == 'ssut':
+        if info.remote:
+            staging = sum(part.download_size for part in selected)
+        elif _needs_local_stage(info):
+            staging = info.payload_size
+    needed = sum(part.size for part in selected)
+    if shutil.disk_usage(output).free < needed + staging + 128 * 1024 * 1024:
+        raise ValueError('输出磁盘可用空间不足，需要镜像空间及所选分区的临时数据空间。')
+
+    binary = engine_path(choice, paths.get(choice, ''))
+    log(f'使用 {choice} 引擎；输出镜像在独立临时目录生成，完成校验后发布。')
+    image_dir.mkdir()
+    input_source = info.source
+    if choice == 'ssut':
+        if info.remote:
+            input_source = stage_subset(info, names, tmp / 'subset.payload.bin', cancel, progress)
+        elif _needs_local_stage(info):
+            input_source = stage_local_payload(info, tmp / 'local.payload.bin', cancel, progress)
+        args = [binary, '-m', '-c', '4', '-o', image_dir, '-p', ','.join(names)]
+        if old_dir:
+            args += ['-old', old_dir]
+        args += [input_source]
+    else:
+        args = [binary, 'extract', input_source, '-o', image_dir, '-p', ','.join(names),
+                '--workers', '4', '--http-workers', '4']
+    run_process(args, cancel, progress, log, names)
+    return image_dir
+
+
+def _verify_images(image_dir, selected, cancel, progress, log):
+    report = []
+    for part in selected:
+        check_cancel(cancel)
+        image = image_dir / (part.name + '.img')
+        if not image.is_file():
+            raise RuntimeError('引擎未生成所选镜像：' + part.name)
+        size = image.stat().st_size
+        if part.size and size != part.size:
+            raise RuntimeError(part.name + ' 输出大小不匹配，拒绝发布。')
+        actual = file_hash(image, 'sha256', cancel, progress)
+        if part.sha256 and actual != part.sha256:
+            raise RuntimeError(part.name + ' SHA256 不匹配，拒绝发布。')
+        if not part.sha256:
+            log(part.name + '：manifest 未提供镜像哈希；已计算 SHA256，无法与官方值比对。')
+        report.append({'partition': part.name, 'size': size, 'sha256': actual, 'manifest_verified': bool(part.sha256)})
+    return report
+
+
+def _publish_images(image_dir, names, output, staged_report, log):
+    published = []
+    try:
+        for name in names:
+            source = image_dir / (name + '.img')
+            destination = output / source.name
+            source_stat = source.stat()
+            if os.name == 'nt':
+                # Windows rename fails atomically if the destination already exists.
+                os.rename(source, destination)
+            else:
+                os.link(source, destination)
+            published.append((destination, source_stat))
+        os.replace(staged_report, output / staged_report.name)
+    except BaseException:
+        for path, source_stat in reversed(published):
+            try:
+                if os.path.samestat(path.lstat(), source_stat):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log(f'无法撤回本次已发布的镜像 {path.name}：{exc}')
+        raise
+
+
 def extract(info,names,output,old_dir,cancel,progress,log,engine='auto',paths=None):
     names=list(dict.fromkeys(names));selected=[p for p in info.partitions if p.name in names]
     if not names or len(selected)!=len(names):raise ValueError('请选择包内实际存在的一个或多个镜像。')
-    output=Path(output).expanduser().resolve();output.mkdir(parents=True,exist_ok=True)
+    check_cancel(cancel)
     if info.remote and info.compressed:raise ValueError('此远程 ZIP 的 payload 被压缩。请下载完整固件后本地解包。')
+    verify_source(info)
+    output=Path(output).expanduser().resolve();output.mkdir(parents=True,exist_ok=True)
     for part in selected:
-        if (output/(part.name+'.img')).exists():raise FileExistsError(f'{part.name}.img 已存在，请选择一个新输出目录。')
-    needed=sum(p.size for p in selected)
-    staging=sum(p.download_size for p in selected) if info.remote else 0
-    if shutil.disk_usage(output).free<needed+staging+128*1024*1024:
-        raise ValueError('输出磁盘可用空间不足，需要镜像空间及所选分区的临时数据空间。')
+        if os.path.lexists(output / (part.name + '.img')):
+            raise FileExistsError(f'{part.name}.img 已存在，请选择一个新输出目录。')
     needs_source=any(p.needs_source for p in selected)
+    types={op['type'] for p in selected for op in p.operations}
+    xishang_source = not info.compressed and info.payload_entry in ('', 'payload.bin')
+    if engine == 'auto':
+        use_xishang = (info.remote and xishang_source and not needs_source and types <= XISHANG_SUPPORTED
+                       and all(part.sha256 for part in selected))
+        choices = ('xishang', 'ssut') if use_xishang else ('ssut',)
+    elif engine in ('ssut', 'xishang'):
+        choices = (engine,)
+    else:
+        raise ValueError('未知的解包引擎。')
+    if choices[0] == 'ssut' and types - SSUT_SUPPORTED:
+        unsupported = ', '.join(OP_NAMES.get(t, str(t)) for t in sorted(types - SSUT_SUPPORTED))
+        raise ValueError(f'所选分区含当前 ssut 不支持的操作：{unsupported}。请选择其他分区或全量包。')
+    if choices[0] == 'xishang':
+        if not xishang_source:
+            raise ValueError('xishang 需要原始 payload.bin，或 ZIP 根目录中未压缩的 payload.bin。请改用 ssut。')
+        if needs_source:
+            raise ValueError('所选分区需要源镜像。请使用 ssut 校验基线并合成增量分区。')
+        if not types <= XISHANG_SUPPORTED:
+            raise ValueError('所选分区含 xishang 未支持的操作，请选择 ssut 引擎或其他分区。')
     if needs_source:
         if not old_dir:raise ValueError('所选分区为增量操作，需要对应基线版本的原始镜像目录。')
         old_dir=Path(old_dir).expanduser().resolve()
@@ -75,54 +177,26 @@ def extract(info,names,output,old_dir,cancel,progress,log,engine='auto',paths=No
                 raise ValueError(part.name+' 基线镜像大小与 manifest 不匹配。')
             if part.old_sha256 and file_hash(old,'sha256',cancel,progress)!=part.old_sha256:
                 raise ValueError(part.name+' 基线镜像 SHA256 不匹配，请选择正确的基线版本。')
-    types={op['type'] for p in selected for op in p.operations}
-    automatic=engine=='auto'
-    if automatic:engine='xishang' if info.remote and not needs_source and types<=XISHANG_SUPPORTED else 'ssut'
-    if engine=='ssut' and types & SSUT_UNSUPPORTED:
-        from .payload import OP_NAMES
-        raise ValueError('所选分区含当前 ssut 不支持的操作：'+', '.join(OP_NAMES[t] for t in sorted(types&SSUT_UNSUPPORTED))+'。请选择其他分区或全量包。')
-    if engine=='xishang' and not types<=XISHANG_SUPPORTED:
-        raise ValueError('所选分区含 xishang 未支持的操作，请选择 ssut 引擎或其他分区。')
-    binary=engine_path(engine,(paths or {}).get(engine,''))
-    log(f'使用 {engine} 引擎；输出镜像在独立临时目录生成，完成校验后发布。')
-    with tempfile.TemporaryDirectory(prefix='.oplus-extract-',dir=output) as tmp:
-        tmp=Path(tmp);input_source=info.source;image_dir=tmp/'images';image_dir.mkdir()
-        if engine=='ssut' and info.remote:
-            input_source=stage_subset(info,names,tmp/'subset.payload.bin',cancel,progress)
-        if engine=='ssut':
-            args=[binary,'-m','-c','4','-o',image_dir,'-p',','.join(names)]
-            if needs_source:args+=['-old',old_dir]
-            args+=[input_source]
-        else:
-            args=[binary,'extract-diff' if needs_source else 'extract',input_source,'-o',image_dir,'-p',','.join(names)]
-            if needs_source:args+=['--old',old_dir,'-w','4']
-            else:args+=['--workers','4','--http-workers','4']
-        try:
-            run_process(args,cancel,progress,log,names)
-        except RuntimeError as e:
-            if not automatic or engine!='xishang':raise
+    for choice in choices:
+        with tempfile.TemporaryDirectory(prefix='.oplus-extract-', dir=output) as directory:
+            tmp = Path(directory)
+            try:
+                image_dir = _run_engine(choice, info, names, selected, tmp, output, old_dir if needs_source else None,
+                                        cancel, progress, log, paths or {})
+                report = _verify_images(image_dir, selected, cancel, progress, log)
+            except (OSError, RuntimeError) as exc:
+                if choices != ('xishang', 'ssut') or choice != 'xishang':
+                    raise
+                check_cancel(cancel)
+                reason = str(exc).partition('\n')[0]
+                log(f'xishang 未能完成，自动切换 ssut 按需提取：{reason}')
+                continue
+            verify_source(info)
+            staged_report = tmp / 'extraction-report.json'
+            atomic_json(staged_report, {'engine': choice, 'source_type': 'remote' if info.remote else 'local',
+                                        'metadata': info.metadata, 'images': report})
             check_cancel(cancel)
-            log('xishang 未能完成，自动切换 ssut 按需提取：'+str(e).splitlines()[0])
-            engine='ssut';binary=engine_path('ssut',(paths or {}).get('ssut',''))
-            image_dir=tmp/'fallback-images';image_dir.mkdir()
-            input_source=stage_subset(info,names,tmp/'fallback.payload.bin',cancel,progress) if info.remote else info.source
-            args=[binary,'-m','-c','4','-o',image_dir,'-p',','.join(names),input_source]
-            run_process(args,cancel,progress,log,names)
-        report=[]
-        for part in selected:
-            check_cancel(cancel)
-            image=image_dir/(part.name+'.img')
-            if not image.is_file():raise RuntimeError('引擎未生成所选镜像：'+part.name)
-            if part.size and image.stat().st_size!=part.size:raise RuntimeError(part.name+' 输出大小不匹配，拒绝发布。')
-            actual=file_hash(image,'sha256',cancel,progress)
-            if part.sha256 and actual!=part.sha256:raise RuntimeError(part.name+' SHA256 不匹配，拒绝发布。')
-            if not part.sha256:log(part.name+'：manifest 未提供镜像哈希；已计算 SHA256，无法与官方值比对。')
-            report.append({'partition':part.name,'size':image.stat().st_size,'sha256':actual,'manifest_verified':bool(part.sha256)})
-        # Verify all files before publishing any of them. Refuse late collisions.
-        for part in selected:
-            if (output/(part.name+'.img')).exists():raise FileExistsError('输出文件在任务期间已被创建，请选择新目录。')
-        for part in selected:os.replace(image_dir/(part.name+'.img'),output/(part.name+'.img'))
-        atomic_json(output/'extraction-report.json',{'engine':engine,'source_type':'remote' if info.remote else 'local',
-                    'metadata':info.metadata,'images':report})
-    progress(1,1,f'完成：{len(selected)} 个镜像已提取并核验')
+            _publish_images(image_dir, [part.name for part in selected], output, staged_report, log)
+        break
+    progress(1, 1, f'完成：{len(selected)} 个镜像已提取并核验')
     return output

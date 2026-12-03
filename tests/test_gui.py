@@ -1,5 +1,7 @@
 import os
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+import json
+import threading
 import unittest
 import tempfile
 import time
@@ -174,6 +176,7 @@ class GuiTests(unittest.TestCase):
     def test_push_file_picker_keeps_selected_downgrade_record(self):
         record = Package('PHY110','cn','降级包','全量包','16','OTA','System','',
                          recipe={'downgrade':True},md5='a'*32)
+        self.win.load_catalog();self.win.catalog_timer.stop()
         self.win.selected_package = record
         self.win.settings['download_dir'] = str(self.root)
         file = self.root/'renamed.ozip'
@@ -211,7 +214,7 @@ class GuiTests(unittest.TestCase):
         self.choose_model('PKB110')
         with patch.object(tracker,'query_all',side_effect=query):self.win.query_firmware();self.wait_job()
         self.assertEqual(self.win.package_table.rowCount(),1)
-        with patch.object(tracker,'resolve_url',side_effect=lambda url:url),patch.object(payload,'inspect',return_value=info) as inspect:
+        with patch.object(tracker,'resolve_url',side_effect=lambda url, **kw:url),patch.object(payload,'inspect',return_value=info) as inspect:
             self.win.use_online_package();self.wait_job()
             inspect.assert_called_once();self.assertEqual(inspect.call_args.args[0],p.url)
         self.assertEqual(self.win.image_table.rowCount(),3);self.assertIs(self.win.info,info)
@@ -223,6 +226,50 @@ class GuiTests(unittest.TestCase):
         self.choose_model('PKB110');self.assertIsNotNone(self.win.info);self.assertEqual(self.win.source_edit.text(),str(archive))
         self.win.start_job(lambda c,s:None)
         self.assertFalse(self.win.target_mode.isEnabled());self.assertFalse(self.win.model_combo.isEnabled())
+        self.assertFalse(self.win.params['model'].isEnabled());self.assertFalse(self.win.params['nvid'].isEnabled())
         self.wait_job();self.assertTrue(self.win.target_mode.isEnabled());self.assertTrue(self.win.model_combo.isEnabled())
+
+    def test_scan_is_cancellable_and_serialized_with_other_tasks(self):
+        started = threading.Event()
+        current = self.connect_device()
+        def scan(custom, *, cancel):
+            started.set()
+            if not cancel.wait(3):raise AssertionError('scan cancellation not delivered')
+            return [], []
+        with patch.object(adb, 'scan', side_effect=scan):
+            self.win.scan_devices()
+            self.assertTrue(started.wait(3))
+            self.assertFalse(self.win.start_job(lambda c, s: None))
+            self.assertFalse(self.win.query_button.isEnabled())
+            self.win.cancel_button.click()
+            deadline = time.monotonic() + 3
+            while self.win.scan_job and time.monotonic() < deadline:
+                self.qt.processEvents();QTest.qWait(10)
+            self.assertIsNone(self.win.scan_job)
+        self.assertIs(self.win.current_device, current)
+        self.assertTrue(self.win.scan_button.isEnabled())
+
+    def test_scope_clears_pasted_url_even_when_local_mode_is_selected(self):
+        self.win.load_catalog()
+        url = 'https://example.invalid/old.zip'
+        self.win.source_edit.setText(url)
+        self.choose_model('PKB110')
+        self.assertEqual(self.win.source_edit.text(), '')
+
+    def test_saved_default_folder_excludes_the_suggested_package_subdirectory(self):
+        self.win.catalog.put([Package('PHY110','cn','正式版','全量包','17','OTA','System',
+                                      'https://example.invalid/update.ozip?key=1')])
+        self.win.load_catalog()
+        self.win.output_edit.setText(str(self.root))
+        with patch.object(self.win, 'inspect_source'), patch.object(app, 'DATA', self.root):
+            self.win.use_online_package()
+            suggestion = Path(self.win.output_edit.text())
+            self.assertEqual(suggestion.parent, self.root)
+            self.win.save_settings()
+            settings = json.loads((self.root / 'settings.json').read_text(encoding='utf-8'))
+            self.assertEqual(settings['output_dir'], str(self.root))
+            self.win.use_online_package()
+            self.assertEqual(Path(self.win.output_edit.text()), suggestion)
+        self.assertTrue(app.package_filename(self.win.selected_package).endswith('.ozip'))
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -4,7 +4,9 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -23,8 +25,14 @@ def check_cancel(cancel: threading.Event):
         raise Cancelled('任务已取消；下载临时文件可继续使用。')
 
 def valid_url(url: str) -> str:
-    p = urlsplit(url)
-    if p.scheme not in ('https', 'http') or not p.hostname or p.username or p.password:
+    try:
+        p = urlsplit(url)
+        port = p.port
+        valid = (p.scheme in ('https', 'http') and p.hostname and p.username is None
+                 and port != 0 and not any(c.isspace() for c in p.netloc))
+    except (TypeError, ValueError):
+        valid = False
+    if not valid or any(ord(c) < 32 or ord(c) == 127 for c in url):
         raise ValueError('请输入有效的 HTTP/HTTPS 固件链接。')
     return url
 
@@ -42,9 +50,24 @@ def size_text(size: int) -> str:
 
 def atomic_json(path: Path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-    os.replace(tmp, path)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix=path.name + '.', suffix='.tmp', delete=False) as file:
+            tmp = Path(file.name)
+            json.dump(value, file, ensure_ascii=False, indent=2)
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as exc:
+                # Windows can temporarily lock the destination during another replace or read.
+                if getattr(exc, 'winerror', None) not in (5, 32, 33) or attempt == 5:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 def file_hash(path: Path, algorithm='sha256', cancel=None, progress=None) -> str:
     h = hashlib.new(algorithm)

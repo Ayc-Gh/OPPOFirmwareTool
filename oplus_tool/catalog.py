@@ -5,17 +5,28 @@ import re
 import sqlite3
 from pathlib import Path
 from contextlib import contextmanager
-from dataclasses import dataclass, asdict, field
+from dataclasses import dataclass, asdict, field, replace
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from vendor.oplus_tracker.config import OTA_REGION_CONFIG
-from .common import DATA
+from .common import DATA, atomic_json
 
 MANIFEST_EVIDENCE = '已读取 payload manifest 核验'
 
 def effective_nvid(region, nvid):
     """The OTA client sends the region's carrier ID when the override is empty."""
     return nvid or OTA_REGION_CONFIG.get(region, {}).get('carrier_id', '')
+
+def component_pairs(components):
+    if not isinstance(components, str):
+        raise ValueError('组件基线必须为文本。')
+    pairs = {}
+    for entry in components.split(','):
+        name, sep, version = (part.strip() for part in entry.partition(':'))
+        if not sep or not name or not version or (name in pairs and pairs[name] != version):
+            raise ValueError('组件基线应为逗号分隔的 名称:版本，同一组件只能使用一个版本。')
+        pairs[name] = version
+    return tuple(sorted(pairs.items()))
 
 def date_from_version(version):
     m = re.search(r'_(20\d{10})(?:\D|$)', version)
@@ -27,7 +38,7 @@ def date_from_version(version):
     return ''
 
 def major_from_version(version):
-    m = re.search(r'(?:ColorOS\s*|[_Vv])(\d{1,2})\.\d', version, re.I)
+    m = re.search(r'(?:^|ColorOS\s*|[_Vv])(\d{1,2})\.\d', version, re.I)
     return m[1] if m else '未知'
 
 @dataclass
@@ -76,13 +87,13 @@ class Package:
                            self.component, self.version], ensure_ascii=False)
 
     def same_artifact(self, other):
-        if self.artifact_key != other.artifact_key:
+        if self.artifact_key != other.artifact_key or (self.size and other.size and self.size != other.size):
             return False
         shared_digest = False
         for attr, length in (('sha256', 64), ('md5', 32)):
             left, right = getattr(self, attr), getattr(other, attr)
             if left and right:
-                if left.lower() != right.lower() or not re.fullmatch(f'[a-fA-F0-9]{{{length}}}', left):
+                if str(left).lower() != str(right).lower() or not re.fullmatch(f'[a-fA-F0-9]{{{length}}}', str(left)):
                     return False
                 shared_digest = True
         if shared_digest:
@@ -128,17 +139,27 @@ class Catalog:
     def _put(self, db, package):
         # A fresh OPEX response corrects records misclassified by older clients.
         is_patch = package.kind == '补丁包'
-        if is_patch or package.evidence == MANIFEST_EVIDENCE:
-            rows = db.execute('SELECT id, body FROM packages WHERE artifact_key=?',
-                              (package.artifact_key,)).fetchall()
-            for old_id, body in rows:
-                old = Package(**json.loads(body))
-                if not package.same_artifact(old):
-                    continue
-                if old.kind == '补丁包' and not is_patch:
-                    return
-                if is_patch and (old.kind == '补丁包' or old.evidence == MANIFEST_EVIDENCE):
-                    db.execute('DELETE FROM packages WHERE id=?', (old_id,))
+        rows = db.execute('SELECT id, body FROM packages WHERE artifact_key=?', (package.artifact_key,)).fetchall()
+        previous = []
+        for old_id, body in rows:
+            old = Package(**json.loads(body))
+            if package.same_artifact(old):
+                previous.append((old_id, old))
+        if not is_patch and any(old.kind == '补丁包' for _, old in previous):
+            return
+        for old_id, old in previous:
+            same_variant = (old.kind, old.base_version, str(old.md5 or '').lower(), str(old.sha256 or '').lower()) == (
+                package.kind, package.base_version, str(package.md5 or '').lower(), str(package.sha256 or '').lower())
+            if not (same_variant or is_patch and (old.kind == '补丁包' or old.evidence == MANIFEST_EVIDENCE)):
+                continue
+            if old.public_query and old.recipe and not package.public_query:
+                package = replace(package, recipe=old.recipe, public_query=True)
+            if old.evidence == MANIFEST_EVIDENCE and same_variant:
+                package = replace(package, evidence=old.evidence,
+                                  major=old.major if package.major == '未知' else package.major,
+                                  published=package.published or old.published,
+                                  date_source=package.date_source if package.published else old.date_source)
+            db.execute('DELETE FROM packages WHERE id=?', (old_id,))
         package.fetched = datetime.now(timezone.utc).isoformat()
         db.execute('INSERT OR REPLACE INTO packages (id,model,region,nvid,artifact_key,body) VALUES (?,?,?,?,?,?)',
                    (package.id, package.model, package.region, package.nvid, package.artifact_key,
@@ -160,17 +181,17 @@ class Catalog:
             self._put(db, package)
     def export(self, model, region, path, nvid=''):
         # Links may expire. Device credentials are deliberately absent.
-        path.write_text(json.dumps([asdict(p) for p in self.list(model,region,nvid)],ensure_ascii=False,indent=2),encoding='utf-8')
+        atomic_json(path, [asdict(p) for p in self.list(model, region, nvid)])
     def remember_baseline(self, model, region, ota, components, nvid='', source='ADB 设备属性'):
         # Only public firmware component versions are recorded. No device IDs.
-        if not model or not region or not ota.startswith(model+'_') or not components:
+        if not model or not region or not isinstance(ota, str) or not ota.startswith(model+'_') or not components:
             return False
-        pairs=[]
-        for pair in components.split(','):
-            name,sep,value=pair.partition(':')
-            if not sep or not name.strip() or not value.strip():return False
-            pairs.append((name.strip(),value.strip()))
-        components=','.join(name+':'+value for name,value in sorted(set(pairs)))
+        try:
+            pairs = component_pairs(components)
+        except ValueError:
+            return False
+        components = ','.join(f'{name}:{version}' for name, version in pairs)
+        nvid = effective_nvid(region, nvid)
         body={'model':model,'region':region,'ota':ota,'components':components,'nvid':nvid,'source':source}
         key=hashlib.sha256(json.dumps([model,region,ota,components,nvid]).encode()).hexdigest()
         with self.connect() as db:

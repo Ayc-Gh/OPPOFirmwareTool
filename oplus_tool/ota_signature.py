@@ -68,12 +68,14 @@ def _signature(file):
     if (signer["signed_attrs"].native is not None or digest_name not in digest_types
             or signer["signature_algorithm"]["algorithm"].native not in ("rsassa_pkcs1v15", digest_name + "_rsa")):
         raise ValueError("不支持此 Android 整包签名算法")
-    return size - comment_size - 2, digest_types[digest_name](), signer["signature"].native
+    return size - comment_size - 2, digest_types[digest_name](), signer["signature"].native, eocd[20:]
 
 
 def verify_device_ota_signature(path, serial, custom_adb, cancel=None, progress=None):
+    if cancel is not None:
+        check_cancel(cancel)
     with path.open("rb") as file:
-        signed_size, algorithm, signature = _signature(file)
+        signed_size, algorithm, signature, signed_footer = _signature(file)
         try:
             keys = list(_device_keys(serial, custom_adb))
         except (OSError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
@@ -96,9 +98,11 @@ def verify_device_ota_signature(path, serial, custom_adb, cancel=None, progress=
             if progress:
                 progress(signed_size - remaining, signed_size, "正在用手机信任的 OTA 公钥验证同版本包…")
         # Bind the signed bytes to exactly the SHA-256 later checked on the phone.
-        full_file.update(file.read(65537))
-        if file.read(1):
-            raise ValueError("读取签名时文件大小发生变化")
+        if file.read(len(signed_footer) + 1) != signed_footer:
+            raise ValueError("读取签名时文件尾部发生变化")
+        full_file.update(signed_footer)
+    if cancel is not None:
+        check_cancel(cancel)
     signed_digest = digest.finalize()
     for key in keys:
         try:
